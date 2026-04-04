@@ -1,173 +1,249 @@
 #!/usr/bin/env python3
-"""taskrunner - Simple task runner from a YAML-like config.
+"""taskrunner - simple task runner from JSON taskfiles (like Make but simpler)."""
 
-One file. Zero deps. Run tasks by name.
+import argparse, sys, os, json, subprocess, time, re, shlex
 
-Usage:
-  taskrunner.py list                    → list available tasks
-  taskrunner.py run build               → run the 'build' task
-  taskrunner.py run test --dry-run      → show what would run
-  taskrunner.py init                    → create example Taskfile
+DEFAULT_TASKFILE = "tasks.json"
 
-Taskfile format (tasks.json):
-  {"tasks":{"build":{"cmd":"echo building","desc":"Build project"},
-   "test":{"cmd":["pytest","echo done"],"deps":["build"]}}}
-"""
-
-import argparse
-import json
-import os
-import subprocess
-import sys
-import time
-
-TASKFILE = "tasks.json"
-
-EXAMPLE = {
-    "tasks": {
-        "build": {
-            "cmd": "echo 'Building...'",
-            "desc": "Build the project",
-        },
-        "test": {
-            "cmd": ["echo 'Running tests...'", "echo 'All passed!'"],
-            "desc": "Run tests",
-            "deps": ["build"],
-        },
-        "clean": {
-            "cmd": "echo 'Cleaning...'",
-            "desc": "Clean build artifacts",
-        },
-        "deploy": {
-            "cmd": "echo 'Deploying...'",
-            "desc": "Deploy to production",
-            "deps": ["build", "test"],
-            "env": {"NODE_ENV": "production"},
-        },
-    }
-}
-
-
-def load_tasks(path: str = TASKFILE) -> dict:
+def load_tasks(path):
+    if not os.path.exists(path):
+        return None
     with open(path) as f:
         return json.load(f)
 
+def resolve_vars(s, env):
+    """Replace ${VAR} and $VAR patterns."""
+    def repl(m):
+        name = m.group(1) or m.group(2)
+        return env.get(name, m.group(0))
+    return re.sub(r'\$\{(\w+)\}|\$(\w+)', repl, s)
 
-def resolve_deps(tasks: dict, name: str, resolved: list = None, seen: set = None):
-    if resolved is None:
-        resolved = []
-    if seen is None:
-        seen = set()
-    if name in seen:
-        return resolved
-    seen.add(name)
-    task = tasks.get(name, {})
-    for dep in task.get("deps", []):
-        resolve_deps(tasks, dep, resolved, seen)
-    if name not in resolved:
-        resolved.append(name)
-    return resolved
+def run_task(tasks, name, env, ran=None, verbose=False):
+    if ran is None:
+        ran = set()
+    if name in ran:
+        return True
+    
+    task = tasks.get(name)
+    if not task:
+        print(f"  ❌ Unknown task: {name}")
+        return False
 
+    # Dependencies
+    deps = task.get("deps", [])
+    for dep in deps:
+        if not run_task(tasks, dep, env, ran, verbose):
+            return False
 
-def run_task(tasks: dict, name: str, dry_run: bool = False, verbose: bool = False) -> int:
-    order = resolve_deps(tasks, name)
-
-    for task_name in order:
-        task = tasks.get(task_name)
-        if not task:
-            print(f"  ❌ Unknown task: {task_name}", file=sys.stderr)
-            return 1
-
-        cmds = task.get("cmd", [])
-        if isinstance(cmds, str):
-            cmds = [cmds]
-
-        env = os.environ.copy()
-        env.update(task.get("env", {}))
-
-        for cmd in cmds:
-            if dry_run:
-                print(f"  [dry-run] {task_name}: {cmd}")
-                continue
-
+    # Condition
+    condition = task.get("if")
+    if condition:
+        r = subprocess.run(condition, shell=True, capture_output=True)
+        if r.returncode != 0:
             if verbose:
-                print(f"  [{task_name}] {cmd}")
+                print(f"  ⏭ {name}: condition failed, skipping")
+            ran.add(name)
+            return True
 
-            start = time.monotonic()
-            r = subprocess.run(cmd, shell=True, env=env)
-            elapsed = time.monotonic() - start
+    # Run commands
+    cmds = task.get("run", [])
+    if isinstance(cmds, str):
+        cmds = [cmds]
 
-            if r.returncode != 0:
-                print(f"  ❌ {task_name} failed (exit {r.returncode}, {elapsed:.1f}s)", file=sys.stderr)
-                return r.returncode
+    desc = task.get("desc", "")
+    print(f"  ▸ {name}" + (f" — {desc}" if desc else ""))
 
-            if verbose:
-                print(f"  ✅ {task_name} ({elapsed:.1f}s)")
+    task_env = {**os.environ, **env, **task.get("env", {})}
+    workdir = task.get("dir", ".")
+    t0 = time.time()
 
-    return 0
+    for cmd in cmds:
+        cmd = resolve_vars(cmd, task_env)
+        if verbose:
+            print(f"    $ {cmd}")
+        r = subprocess.run(cmd, shell=True, env=task_env, cwd=workdir)
+        if r.returncode != 0:
+            if not task.get("ignore_error", False):
+                print(f"  ❌ {name}: command failed (exit {r.returncode})")
+                return False
 
+    dt = time.time() - t0
+    if verbose:
+        print(f"    ✅ {dt:.2f}s")
 
-def cmd_list(args):
-    try:
-        config = load_tasks()
-    except FileNotFoundError:
-        print(f"No {TASKFILE} found. Run 'taskrunner.py init' to create one.")
-        return 1
-
-    tasks = config.get("tasks", {})
-    if not tasks:
-        print("No tasks defined")
-        return
-
-    for name, task in tasks.items():
-        desc = task.get("desc", "")
-        deps = ", ".join(task.get("deps", []))
-        deps_str = f" (deps: {deps})" if deps else ""
-        print(f"  {name:20s} {desc}{deps_str}")
-
+    ran.add(name)
+    return True
 
 def cmd_run(args):
-    try:
-        config = load_tasks()
-    except FileNotFoundError:
-        print(f"No {TASKFILE} found.", file=sys.stderr)
-        return 1
+    taskfile = load_tasks(args.file)
+    if not taskfile:
+        print(f"  {args.file} not found")
+        print(f"  Create one with: taskrunner init")
+        return
 
-    tasks = config.get("tasks", {})
-    return run_task(tasks, args.name, args.dry_run, args.verbose)
+    tasks = taskfile.get("tasks", {})
+    env = taskfile.get("env", {})
+    env.update({k: v for item in (args.env or []) for k, v in [item.split("=", 1)]})
+    
+    names = args.tasks or [taskfile.get("default", "")]
+    if not names[0]:
+        print("  No task specified and no default set")
+        print(f"  Available: {', '.join(tasks.keys())}")
+        return
 
+    t0 = time.time()
+    success = True
+    for name in names:
+        if not run_task(tasks, name, env, verbose=args.verbose):
+            success = False
+            break
+
+    dt = time.time() - t0
+    if success:
+        print(f"\n  ✅ Done in {dt:.2f}s")
+    else:
+        print(f"\n  ❌ Failed after {dt:.2f}s")
+        sys.exit(1)
+
+def cmd_list(args):
+    taskfile = load_tasks(args.file)
+    if not taskfile:
+        print(f"  {args.file} not found")
+        return
+
+    tasks = taskfile.get("tasks", {})
+    default = taskfile.get("default", "")
+
+    print(f"\n  Tasks ({len(tasks)}):\n")
+    for name, task in sorted(tasks.items()):
+        desc = task.get("desc", "")
+        deps = task.get("deps", [])
+        cmds = task.get("run", [])
+        if isinstance(cmds, str):
+            cmds = [cmds]
+        
+        marker = " ★" if name == default else ""
+        print(f"  {name:<20} {desc}")
+        if deps:
+            print(f"  {'':>20} deps: {', '.join(deps)}")
+        if args.verbose:
+            for cmd in cmds:
+                print(f"  {'':>20} $ {cmd}")
+        print()
 
 def cmd_init(args):
-    if os.path.exists(TASKFILE) and not args.force:
-        print(f"{TASKFILE} already exists (use --force)")
-        return 1
-    with open(TASKFILE, "w") as f:
-        json.dump(EXAMPLE, f, indent=2)
-    print(f"✅ Created {TASKFILE} with example tasks")
+    """Create a sample tasks.json."""
+    sample = {
+        "default": "build",
+        "env": {"APP_NAME": "myapp"},
+        "tasks": {
+            "clean": {
+                "desc": "Remove build artifacts",
+                "run": ["rm -rf dist/ build/ *.egg-info/"]
+            },
+            "lint": {
+                "desc": "Run linter",
+                "run": ["python3 -m py_compile *.py"]
+            },
+            "test": {
+                "desc": "Run tests",
+                "deps": ["lint"],
+                "run": ["python3 -m pytest tests/ -v"],
+                "ignore_error": True
+            },
+            "build": {
+                "desc": "Build project",
+                "deps": ["clean", "test"],
+                "run": [
+                    "echo Building ${APP_NAME}...",
+                    "mkdir -p dist",
+                    "echo 'Build complete'"
+                ]
+            },
+            "deploy": {
+                "desc": "Deploy to production",
+                "deps": ["build"],
+                "run": ["echo Deploying ${APP_NAME}..."],
+                "if": "test -f dist/app.tar.gz"
+            }
+        }
+    }
+    path = args.file
+    if os.path.exists(path):
+        print(f"  {path} already exists")
+        return
+    with open(path, "w") as f:
+        json.dump(sample, f, indent=2)
+    print(f"  ✅ Created {path}")
+    print(f"  Run: python3 taskrunner.py run")
 
+def cmd_graph(args):
+    """Show task dependency graph."""
+    taskfile = load_tasks(args.file)
+    if not taskfile:
+        print(f"  {args.file} not found")
+        return
+
+    tasks = taskfile.get("tasks", {})
+    print(f"\n  Task Graph:\n")
+
+    def show(name, prefix="", visited=None):
+        if visited is None:
+            visited = set()
+        task = tasks.get(name, {})
+        desc = task.get("desc", "")
+        marker = " (circular!)" if name in visited else ""
+        print(f"  {prefix}{name}{marker}" + (f" — {desc}" if desc else ""))
+        if name in visited:
+            return
+        visited.add(name)
+        deps = task.get("deps", [])
+        for i, dep in enumerate(deps):
+            is_last = i == len(deps) - 1
+            connector = "└── " if is_last else "├── "
+            child_prefix = prefix + ("    " if is_last else "│   ")
+            show(dep, prefix + connector, visited.copy())
+
+    # Find root tasks (not depended on by others)
+    all_deps = set()
+    for task in tasks.values():
+        all_deps.update(task.get("deps", []))
+    roots = [n for n in tasks if n not in all_deps]
+    if not roots:
+        roots = list(tasks.keys())[:5]
+    for root in roots:
+        show(root)
+        print()
 
 def main():
     p = argparse.ArgumentParser(description="Simple task runner")
-    sub = p.add_subparsers(dest="cmd")
+    sp = p.add_subparsers(dest="cmd")
 
-    sub.add_parser("list").set_defaults(func=cmd_list)
+    r = sp.add_parser("run", help="Run task(s)")
+    r.add_argument("tasks", nargs="*")
+    r.add_argument("-f", "--file", default=DEFAULT_TASKFILE)
+    r.add_argument("-e", "--env", action="append", help="VAR=value")
+    r.add_argument("-v", "--verbose", action="store_true")
+    r.set_defaults(func=cmd_run)
 
-    s = sub.add_parser("run")
-    s.add_argument("name")
-    s.add_argument("--dry-run", action="store_true")
-    s.add_argument("-v", "--verbose", action="store_true")
-    s.set_defaults(func=cmd_run)
+    l = sp.add_parser("list", help="List tasks")
+    l.add_argument("-f", "--file", default=DEFAULT_TASKFILE)
+    l.add_argument("-v", "--verbose", action="store_true")
+    l.set_defaults(func=cmd_list)
 
-    s = sub.add_parser("init")
-    s.add_argument("--force", action="store_true")
-    s.set_defaults(func=cmd_init)
+    i = sp.add_parser("init", help="Create sample taskfile")
+    i.add_argument("-f", "--file", default=DEFAULT_TASKFILE)
+    i.set_defaults(func=cmd_init)
+
+    g = sp.add_parser("graph", help="Show dependency graph")
+    g.add_argument("-f", "--file", default=DEFAULT_TASKFILE)
+    g.set_defaults(func=cmd_graph)
 
     args = p.parse_args()
     if not args.cmd:
         p.print_help()
-        return 1
-    return args.func(args) or 0
-
+        sys.exit(1)
+    args.func(args)
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
